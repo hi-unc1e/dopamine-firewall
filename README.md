@@ -1,5 +1,8 @@
 # Dopamine Firewall · 多巴胺隔离防火墙
 
+[![ci](https://github.com/hi-unc1e/dopamine-firewall/actions/workflows/ci.yml/badge.svg)](https://github.com/hi-unc1e/dopamine-firewall/actions/workflows/ci.yml)
+[![release](https://github.com/hi-unc1e/dopamine-firewall/actions/workflows/release.yml/badge.svg)](https://github.com/hi-unc1e/dopamine-firewall/actions/workflows/release.yml)
+
 > 想刷手机？先把今天遇到的一个困难概念写清楚。5 分钟打字门控白描，换 30 分钟放行窗口。
 
 一款逆向工具：别人增加连接，它切断冲动。基于 Tauri 2 的置顶桌面小组件，兼容 macOS 与 Windows。

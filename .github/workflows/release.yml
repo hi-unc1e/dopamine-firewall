@@ -1,0 +1,65 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and upload to GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "多巴胺隔离防火墙 v__VERSION__"
+          releaseDraft: false
+          prerelease: false
+          releaseBody: |
+            用「敲代码上瘾」对冲「信息流上瘾」的逆向工具——首个版本。
+
+            **想放行网络？先把今天遇到的一个困难概念写清楚：5 分钟打字门控白描，换 30 分钟放行窗口。**
+
+            ## 安装
+
+            - **macOS（Apple Silicon）**：下载 `.dmg` —— 未签名，首次打开请右键 → 打开
+            - **Windows**：下载 `.msi` 或 NSIS `.exe` —— SmartScreen 提示时选「更多信息 → 仍要运行」
+
+            ## 这个版本有什么
+
+            - 核心循环：⛔ 网络封闭 → 输入困难概念（≥10 字）→ 5 分钟硬核白描 → ✅ 放行 30 分钟 → 自动封闭
+            - 打字门控：停手 30 秒自动暂停计时，单次累计封顶 5 秒——挂机无效
+            - 放行校验全部在 Rust 侧：有效写作时长 + 字数双重复核，写作区禁粘贴
+            - 会话沉淀：概念与白描全文落盘本地，附今日完成数与连续天数 streak
+            - 荣誉门闩：不修改系统防火墙，零权限，Windows/macOS 行为一致
+            - 托盘常驻、置顶小窗、关窗即隐藏
+
+            详见 [README](https://github.com/hi-unc1e/dopamine-firewall/blob/main/README.md)。
