@@ -144,6 +144,49 @@ impl Gate {
         Ok(())
     }
 
+    pub fn heartbeat(&mut self, now_ms: i64, typing_active: bool) -> Result<(), TransitionError> {
+        let Phase::Writing { writing_ms, last_tick_ms } = self.phase else {
+            return Err(TransitionError("只有写作状态接受心跳".into()));
+        };
+        let delta = (now_ms - last_tick_ms).max(0) as u64;
+        let acc = if typing_active {
+            writing_ms + delta.min(HEARTBEAT_CAP_MS)
+        } else {
+            writing_ms
+        };
+        self.phase = Phase::Writing { writing_ms: acc, last_tick_ms: now_ms };
+        Ok(())
+    }
+
+    pub fn complete(&mut self, now_ms: i64, essay: &str) -> Result<(), TransitionError> {
+        let Phase::Writing { writing_ms, .. } = self.phase else {
+            return Err(TransitionError("只有写作状态可以申请放行".into()));
+        };
+        let target = self.writing_target_ms();
+        if writing_ms < target {
+            return Err(TransitionError(format!(
+                "有效写作时长不足：{} / {} ms",
+                writing_ms, target
+            )));
+        }
+        let chars = essay.chars().count() as u64;
+        if chars < self.config.min_chars {
+            return Err(TransitionError(format!(
+                "字数不足：{} / {}",
+                chars, self.config.min_chars
+            )));
+        }
+        let until = now_ms + (self.config.release_minutes as i64) * 60_000;
+        let session = self.sessions.last_mut().expect("写作阶段必有最新会话");
+        session.essay = essay.trim().to_string();
+        session.chars = chars;
+        session.writing_ms = writing_ms;
+        session.completed_at = Some(now_ms);
+        session.released_until = Some(until);
+        self.phase = Phase::Released { until_ms: until };
+        Ok(())
+    }
+
     pub fn status(&self, now_ms: i64, typing_active: Option<bool>) -> StatusView {
         let (phase, remaining_ms, writing_ms, paused) = match &self.phase {
             Phase::Sealed => ("sealed", 0, 0, false),
@@ -239,5 +282,68 @@ mod tests {
         let mut g2 = gate();
         g2.start_intake().unwrap();
         assert!(g2.start_intake().is_err());
+    }
+
+    pub(crate) fn to_writing(g: &mut Gate) {
+        g.start_intake().unwrap();
+        g.begin_writing(now_base(), "浏览器 V8 沙箱逃逸 CVE 的利用链原理")
+            .unwrap();
+    }
+
+    pub(crate) fn force_ms(g: &mut Gate, ms: u64) {
+        g.phase = Phase::Writing { writing_ms: ms, last_tick_ms: now_base() };
+    }
+
+    pub(crate) fn essay(n: usize) -> String {
+        "汉".repeat(n)
+    }
+
+    #[test]
+    fn heartbeat_accrues_only_while_typing_with_cap() {
+        let mut g = gate();
+        to_writing(&mut g);
+        g.heartbeat(now_base() + 1_000, true).unwrap();
+        assert!(matches!(g.phase, Phase::Writing { writing_ms: 1000, .. }));
+        g.heartbeat(now_base() + 2_000, false).unwrap();
+        assert!(matches!(g.phase, Phase::Writing { writing_ms: 1000, .. }));
+        g.heartbeat(now_base() + 62_000, true).unwrap(); // 60s 空档只累计 5s
+        assert!(matches!(g.phase, Phase::Writing { writing_ms: 6000, .. }));
+    }
+
+    #[test]
+    fn heartbeat_rejected_outside_writing() {
+        let mut g = gate();
+        assert!(g.heartbeat(now_base(), true).is_err());
+    }
+
+    #[test]
+    fn complete_requires_time_then_chars() {
+        let mut g = gate();
+        to_writing(&mut g);
+        force_ms(&mut g, 299_999);
+        assert!(g.complete(now_base(), &essay(300)).is_err()); // 时长不足
+        force_ms(&mut g, 300_000);
+        assert!(g.complete(now_base(), &essay(299)).is_err()); // 字数不足
+        g.complete(now_base(), &essay(300)).unwrap();
+        match g.phase {
+            Phase::Released { until_ms } => assert_eq!(until_ms, now_base() + 30 * 60_000),
+            ref other => panic!("期望 Released，实际 {:?}", other),
+        }
+        let s = g.sessions.last().unwrap();
+        assert_eq!(s.chars, 300);
+        assert_eq!(s.completed_at, Some(now_base()));
+        assert_eq!(s.released_until, Some(now_base() + 30 * 60_000));
+    }
+
+    #[test]
+    fn status_shows_paused_when_idle() {
+        let mut g = gate();
+        to_writing(&mut g);
+        g.heartbeat(now_base() + 1_000, false).unwrap();
+        let v = g.status(now_base() + 1_000, Some(false));
+        assert!(v.paused);
+        assert_eq!(v.phase, "writing");
+        let v2 = g.status(now_base() + 1_000, Some(true));
+        assert!(!v2.paused);
     }
 }
