@@ -1,3 +1,4 @@
+use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
 pub const CONCEPT_MIN_CHARS: usize = 10;
@@ -187,6 +188,87 @@ impl Gate {
         Ok(())
     }
 
+    pub fn abandon(&mut self) -> Result<(), TransitionError> {
+        let Phase::Writing { writing_ms, .. } = self.phase else {
+            return Err(TransitionError("只有写作状态可以放弃".into()));
+        };
+        if let Some(s) = self.sessions.last_mut() {
+            s.abandoned = true;
+            s.writing_ms = writing_ms;
+        }
+        self.phase = Phase::Sealed;
+        Ok(())
+    }
+
+    pub fn seal_early(&mut self, now_ms: i64) -> Result<(), TransitionError> {
+        let Phase::Released { until_ms } = self.phase else {
+            return Err(TransitionError("只有放行状态可以提前封闭".into()));
+        };
+        if let Some(s) = self.sessions.last_mut() {
+            if s.released_until == Some(until_ms) {
+                s.released_until = Some(now_ms);
+            }
+        }
+        self.phase = Phase::Sealed;
+        Ok(())
+    }
+
+    pub fn settle(&mut self, now_ms: i64) {
+        if let Phase::Released { until_ms } = self.phase {
+            if now_ms >= until_ms {
+                self.phase = Phase::Sealed;
+            }
+        }
+    }
+
+    pub fn stats(&self, now_ms: i64) -> StatsView {
+        let Some(today) = Local
+            .timestamp_millis_opt(now_ms)
+            .single()
+            .map(|d| d.date_naive())
+        else {
+            return StatsView { today_completed: 0, streak_days: 0 };
+        };
+        let mut days: Vec<chrono::NaiveDate> = self
+            .sessions
+            .iter()
+            .filter(|s| s.completed_at.is_some())
+            .filter_map(|s| {
+                Local
+                    .timestamp_millis_opt(s.completed_at.unwrap())
+                    .single()
+                    .map(|d| d.date_naive())
+            })
+            .collect();
+        days.sort();
+        days.dedup();
+        let today_completed = self
+            .sessions
+            .iter()
+            .filter(|s| s.completed_at.is_some())
+            .filter_map(|s| {
+                Local
+                    .timestamp_millis_opt(s.completed_at.unwrap())
+                    .single()
+                    .map(|d| d.date_naive())
+            })
+            .filter(|&d| d == today)
+            .count() as u64;
+        let start = if days.contains(&today) {
+            Some(today)
+        } else {
+            today.pred_opt()
+        };
+        let mut streak = 0u64;
+        if let Some(mut d) = start {
+            while days.contains(&d) {
+                streak += 1;
+                d = d.pred_opt().unwrap();
+            }
+        }
+        StatsView { today_completed, streak_days: streak }
+    }
+
     pub fn status(&self, now_ms: i64, typing_active: Option<bool>) -> StatusView {
         let (phase, remaining_ms, writing_ms, paused) = match &self.phase {
             Phase::Sealed => ("sealed", 0, 0, false),
@@ -209,7 +291,7 @@ impl Gate {
             min_chars: self.config.min_chars,
             concept_min_chars: CONCEPT_MIN_CHARS as u64,
             config: self.config,
-            stats: StatsView { today_completed: 0, streak_days: 0 },
+            stats: self.stats(now_ms),
             save_warning: false,
         }
     }
@@ -345,5 +427,87 @@ mod tests {
         assert_eq!(v.phase, "writing");
         let v2 = g.status(now_base() + 1_000, Some(true));
         assert!(!v2.paused);
+    }
+
+    pub(crate) fn ts_yesterday_local(t: i64) -> i64 {
+        let d = Local
+            .timestamp_millis_opt(t)
+            .single()
+            .unwrap()
+            .date_naive()
+            .pred_opt()
+            .unwrap();
+        d.and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn abandon_marks_session_and_seals() {
+        let mut g = gate();
+        to_writing(&mut g);
+        force_ms(&mut g, 1234);
+        g.abandon().unwrap();
+        assert_eq!(g.phase, Phase::Sealed);
+        let s = g.sessions.last().unwrap();
+        assert!(s.abandoned);
+        assert_eq!(s.writing_ms, 1234);
+        assert!(s.completed_at.is_none());
+    }
+
+    #[test]
+    fn seal_early_closes_release_window() {
+        let mut g = gate();
+        to_writing(&mut g);
+        force_ms(&mut g, 300_000);
+        g.complete(now_base(), &essay(300)).unwrap();
+        let later = now_base() + 1000;
+        g.seal_early(later).unwrap();
+        assert_eq!(g.phase, Phase::Sealed);
+        assert!(g.sessions.last().unwrap().released_until.unwrap() <= later);
+    }
+
+    #[test]
+    fn settle_expires_release() {
+        let mut g = gate();
+        to_writing(&mut g);
+        force_ms(&mut g, 300_000);
+        g.complete(now_base(), &essay(300)).unwrap();
+        g.settle(now_base() + 30 * 60_000);
+        assert_eq!(g.phase, Phase::Sealed);
+    }
+
+    #[test]
+    fn stats_today_and_streak() {
+        let sessions = vec![
+            ses("a", Some(now_base()), None),
+            ses("b", Some(now_base() + 1000), None),
+            ses("c", Some(ts_yesterday_local(now_base())), None),
+        ];
+        let g = Gate::new(Config::default(), sessions, now_base());
+        let st = g.stats(now_base());
+        assert_eq!(st.today_completed, 2);
+        assert_eq!(st.streak_days, 2);
+    }
+
+    #[test]
+    fn stats_streak_survives_day_without_session() {
+        let g = Gate::new(
+            Config::default(),
+            vec![ses("c", Some(ts_yesterday_local(now_base())), None)],
+            now_base(),
+        );
+        let st = g.stats(now_base());
+        assert_eq!(st.today_completed, 0);
+        assert_eq!(st.streak_days, 1);
+    }
+
+    #[test]
+    fn status_carries_stats() {
+        let g = Gate::new(Config::default(), vec![ses("a", Some(now_base()), None)], now_base());
+        assert_eq!(g.status(now_base(), None).stats.today_completed, 1);
     }
 }
