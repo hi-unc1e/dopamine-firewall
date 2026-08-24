@@ -45,13 +45,13 @@ SEALED(封闭) ──"我有冲动"──▶ INTAKE(输入概念) ──概念�
 | 状态 | 进入条件 | UI 呈现 |
 |------|----------|---------|
 | SEALED | 启动默认态；放行倒计时结束；提前封闭；放弃写作 | "⛔ 网络封闭" + 「我有冲动，申请放行」大按钮 + 统计（今日完成次数 / 连续天数） |
-| INTAKE | 点击申请按钮 | 单行输入"今天遇到的一个困难概念"，≥10 字才亮起「开始硬核白描」（前端提示 + Rust `begin_writing` 复核双重校验） |
+| INTAKE | 点击申请按钮 | 单行输入"今天遇到的一个困难概念"，≥10 字才亮起「开始硬核白描」（前端提示 + Rust `begin_writing` 复核双重校验）；「返回」= cancel_intake 回 SEALED |
 | WRITING | INTAKE 提交 | 5:00 门控倒计时 + 多行白描文本域 + 字数进度；禁止粘贴；「放弃」常驻 |
 | RELEASED | complete() 校验通过 | "✅ 已放行" + 放行剩余时间倒计时 + 「写完了，提前封闭」 |
 
 ### 4.2 打字门控（防挂机核心）
 
-- 前端每秒上报 `heartbeat(chars, typing_active)`：`typing_active` = 距最近一次按键 ≤ 闲置阈值。
+- 前端每秒上报 `heartbeat(typing_active)`：`typing_active` = 距最近一次按键 ≤ 闲置阈值（心跳间隔的累计增量设 5 秒封顶，防止休眠/卡顿一次性刷时长）。
 - Rust 侧仅当 `typing_active` 时累计有效写作毫秒数 `writing_ms`；停手超过阈值即暂停，UI 显示"⏸ 暂停——继续打字才能推进倒计时"。
 - `complete()` 放行条件（Rust 复核，不信任前端）：
   1. `writing_ms ≥ writing_minutes × 60_000`；
@@ -89,14 +89,15 @@ Dopamine_Firewall/
 |------|------|-----------|
 | `get_status` | — | 当前状态 + 各倒计时剩余 + 统计快照 |
 | `start_intake` | — | SEALED → INTAKE |
+| `cancel_intake` | — | INTAKE → SEALED（返回按钮） |
 | `begin_writing(concept)` | 概念文本（≥10 字） | INTAKE → WRITING，创建会话记录 |
-| `heartbeat(chars, typing_active)` | 字数、是否活跃 | 累计 writing_ms，返回剩余毫秒与暂停标志 |
+| `heartbeat(typing_active)` | 是否在打字 | 累计 writing_ms，返回剩余毫秒与暂停标志（字数仅前端本地展示，后端在 complete 时复核） |
 | `complete(essay)` | 白描全文 | 校验 §4.2；通过则 WRITING → RELEASED 并落盘 |
 | `abandon()` | — | WRITING → SEALED，记 abandoned |
 | `seal_early()` | — | RELEASED → SEALED |
 | `get_config` / `set_config` | — | 读写 config.json |
 
-（白描全文仅在 `complete` 提交；心跳只上报字数，不传正文。）
+（白描全文仅在 `complete` 提交；心跳只上报活跃标志，不传正文。）
 
 ### 5.2 数据
 
