@@ -100,6 +100,50 @@ impl Gate {
         self.config.writing_minutes * 60_000
     }
 
+    pub fn start_intake(&mut self) -> Result<(), TransitionError> {
+        match self.phase {
+            Phase::Sealed => {
+                self.phase = Phase::Intake;
+                Ok(())
+            }
+            _ => Err(TransitionError("只有封闭状态可以开始申请".into())),
+        }
+    }
+
+    pub fn cancel_intake(&mut self) -> Result<(), TransitionError> {
+        match self.phase {
+            Phase::Intake => {
+                self.phase = Phase::Sealed;
+                Ok(())
+            }
+            _ => Err(TransitionError("只有概念输入状态可以返回".into())),
+        }
+    }
+
+    pub fn begin_writing(&mut self, now_ms: i64, concept: &str) -> Result<(), TransitionError> {
+        match self.phase {
+            Phase::Intake => {}
+            _ => return Err(TransitionError("只有概念输入状态可以开始写作".into())),
+        }
+        if concept.chars().count() < CONCEPT_MIN_CHARS {
+            return Err(TransitionError(format!("概念至少 {} 个字", CONCEPT_MIN_CHARS)));
+        }
+        let session = Session {
+            id: format!("{}-{}", now_ms, self.sessions.len()),
+            concept: concept.trim().to_string(),
+            essay: String::new(),
+            started_at: now_ms,
+            completed_at: None,
+            abandoned: false,
+            chars: 0,
+            writing_ms: 0,
+            released_until: None,
+        };
+        self.sessions.push(session);
+        self.phase = Phase::Writing { writing_ms: 0, last_tick_ms: now_ms };
+        Ok(())
+    }
+
     pub fn status(&self, now_ms: i64, typing_active: Option<bool>) -> StatusView {
         let (phase, remaining_ms, writing_ms, paused) = match &self.phase {
             Phase::Sealed => ("sealed", 0, 0, false),
@@ -162,5 +206,38 @@ mod tests {
         let g = Gate::new(Config::default(), vec![ses("a", None, None)], now_base());
         assert!(g.sessions[0].abandoned);
         assert_eq!(g.phase, Phase::Sealed);
+    }
+
+    fn gate() -> Gate {
+        Gate::new(Config::default(), vec![], now_base())
+    }
+
+    #[test]
+    fn begin_writing_enforces_concept_min_chars() {
+        let mut g = gate();
+        g.start_intake().unwrap();
+        assert!(g.begin_writing(now_base(), "太短").is_err());
+        assert_eq!(g.phase, Phase::Intake);
+        assert!(g.begin_writing(now_base(), &"困".repeat(10)).is_ok());
+        assert!(matches!(g.phase, Phase::Writing { writing_ms: 0, .. }));
+        assert_eq!(g.sessions.len(), 1);
+    }
+
+    #[test]
+    fn cancel_intake_returns_to_sealed() {
+        let mut g = gate();
+        g.start_intake().unwrap();
+        g.cancel_intake().unwrap();
+        assert_eq!(g.phase, Phase::Sealed);
+    }
+
+    #[test]
+    fn illegal_entry_transitions_rejected() {
+        let mut g = gate();
+        assert!(g.begin_writing(now_base(), &"困".repeat(10)).is_err());
+        assert!(g.cancel_intake().is_err());
+        let mut g2 = gate();
+        g2.start_intake().unwrap();
+        assert!(g2.start_intake().is_err());
     }
 }
